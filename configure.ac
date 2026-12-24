@@ -30,6 +30,10 @@ PKG_CHECK_MODULES([AWS_SDK_SQS],[aws-cpp-sdk-sqs], [], [AC_ERROR([please install
 CXXFLAGS+=" `pkg-config aws-cpp-sdk-sqs --cflags`"
 LDFLAGS+=" `pkg-config aws-cpp-sdk-sqs --libs`"
 
+PKG_CHECK_MODULES([AWS_SDK_SNS],[aws-cpp-sdk-sns], [], [AC_ERROR([please install aws-cpp-sdk-sns-devel to continue.])])
+CXXFLAGS+=" `pkg-config aws-cpp-sdk-sns --cflags`"
+LDFLAGS+=" `pkg-config aws-cpp-sdk-sns --libs`"
+
 PKG_CHECK_MODULES([FREESWITCH],[freeswitch], [], [AC_ERROR([please install freeswitch-devel to continue.])])
 PKG_CHECK_VAR([moddir],[freeswitch],[modulesdir])
 PKG_CHECK_VAR([confdir],[freeswitch],[confdir])

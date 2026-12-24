@@ -4,12 +4,15 @@
 			<!-- Uncomment for a CDR profile, otherwise will be an event profile -->
 			<!-- <param name="type" value="cdr" /> -->
 
-			<!-- SQS settings (AWS credentials are optional) -->
+			<!-- Destination: set exactly one of queue_url (SQS) or topic_arn (SNS) -->
 			<param name="queue_url" value="https://sqs.<region>.amazonaws.com/<account_number>/<queue_name>"/>
+			<!-- <param name="topic_arn" value="arn:aws:sns:<region>:<account_number>:<topic_name>"/> -->
+
+			<!-- AWS credentials are optional (default credential chain is used when omitted) -->
 			<!-- <param name="access_key" value=""/> -->
 			<!-- <param name="secret_key" value=""/> -->
 
-			<!-- Uncomment to mark as a FIFO queue -->
+			<!-- Uncomment for FIFO SQS queues or FIFO SNS topics -->
 			<!-- <param name="sqs_queue_type" value="fifo" /> -->
 
 			<!-- Size of the in-memory internal queue, default 5000 -->

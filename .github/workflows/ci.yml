@@ -55,13 +55,13 @@ jobs:
           make -j"$(nproc)"
           sudo make install
 
-      - name: Build AWS SDK (SQS only) from submodule
+      - name: Build AWS SDK (SQS + SNS) from submodule
         working-directory: deps/aws-sdk-cpp
         run: |
           mkdir build && cd build
           cmake .. -DCMAKE_INSTALL_PREFIX=/usr -DCMAKE_INSTALL_LIBDIR=/usr/lib \
             -DCMAKE_BUILD_TYPE=Release -DENABLE_TESTING=off \
-            -DAUTORUN_UNIT_TESTS=off -DBUILD_ONLY="sqs"
+            -DAUTORUN_UNIT_TESTS=off -DBUILD_ONLY="sqs;sns"
           cmake --build . --parallel "$(nproc)"
           sudo cmake --install .
           sudo ldconfig
