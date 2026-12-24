@@ -1,6 +1,6 @@
 /*
  * FreeSWITCH Modular Media Switching Software Library / Soft-Switch Application
- * mod_sqs.c - Sends FreeSWITCH events to AWS SQS
+ * mod_sqs.c - Sends FreeSWITCH events/CDRs to AWS SQS or SNS
  *
  * Copyright © 2026 Dextrous Technologies, LLC
  *
@@ -27,6 +27,7 @@
 #define DEFAULT_QUEUE_SIZE 5000
 #define DEFAULT_CIRCUIT_BREAKER_MS 10000
 #define DEFAULT_NUM_THREADS 1
+#define MAX_AWS_MESSAGE_BYTES 1048576
 
 /*** SQS Queue Types ***/
 enum sqs_queue_type {
@@ -332,6 +333,8 @@ static switch_status_t mod_sqs_profile_create(const char *name, switch_xml_t cfg
 
 		if (!strcmp(var, "queue_url")) {
 			profile->aws_params->queue_url = switch_core_strdup(pool, val);
+		} else if (!strcmp(var, "topic_arn")) {
+			profile->aws_params->topic_arn = switch_core_strdup(pool, val);
 		} else if (!strcmp(var, "access_key")) {
 			profile->aws_params->access_key_id = switch_core_strdup(pool, val);
 		} else if (!strcmp(var, "secret_key")) {
@@ -377,6 +380,27 @@ static switch_status_t mod_sqs_profile_create(const char *name, switch_xml_t cfg
 		}
 	}
 
+	/* Exactly one destination: SQS queue_url or SNS topic_arn */
+	{
+		int has_queue = profile->aws_params->queue_url && profile->aws_params->queue_url[0] != '\0';
+		int has_topic = profile->aws_params->topic_arn && profile->aws_params->topic_arn[0] != '\0';
+
+		if (has_queue && has_topic) {
+			switch_log_printf(SWITCH_CHANNEL_LOG, SWITCH_LOG_ERROR,
+				"Profile '%s': set either queue_url (SQS) or topic_arn (SNS), not both\n", name);
+			switch_core_destroy_memory_pool(&pool);
+			return SWITCH_STATUS_GENERR;
+		}
+		if (!has_queue && !has_topic) {
+			switch_log_printf(SWITCH_CHANNEL_LOG, SWITCH_LOG_ERROR,
+				"Profile '%s': requires queue_url (SQS) or topic_arn (SNS)\n", name);
+			switch_core_destroy_memory_pool(&pool);
+			return SWITCH_STATUS_GENERR;
+		}
+
+		profile->aws_params->destination = has_topic ? AWS_DEST_SNS : AWS_DEST_SQS;
+	}
+
 	/* Create message queue */
 	if (switch_queue_create(&profile->send_queue, profile->queue_size, profile->pool) != SWITCH_STATUS_SUCCESS) {
 		switch_log_printf(SWITCH_CHANNEL_LOG, SWITCH_LOG_ERROR, "Failed to create send queue for profile: %s\n", name);
@@ -420,17 +444,20 @@ static switch_status_t mod_sqs_profile_create(const char *name, switch_xml_t cfg
 }
 
 /*** Sender Thread ***/
-// this thread will try to retrieve messages out of the internal in-memory queue, and send them to Amazon SQS
+// Retrieve messages from the in-memory queue and publish them to SQS or SNS
 static void *SWITCH_THREAD_FUNC mod_sqs_sender_thread(switch_thread_t *thread, void *data) {
 	mod_sqs_profile_t *profile = (mod_sqs_profile_t *)data;
 	mod_sqs_message_t *msg = NULL;
 	sqs_message_t sqs_msg = {0};
 	char* err = NULL;
+	const char *dest_name;
 
 	if (!profile) {
 		switch_log_printf(SWITCH_CHANNEL_LOG, SWITCH_LOG_ERROR, "Failed to load the profile, terminating sender thread...\n");
 		return NULL;
 	}
+
+	dest_name = (profile->aws_params->destination == AWS_DEST_SNS) ? "SNS" : "SQS";
 
 	// Atomically increment active thread count for the profile
 	__sync_fetch_and_add(&profile->active_threads, 1);
@@ -444,6 +471,8 @@ static void *SWITCH_THREAD_FUNC mod_sqs_sender_thread(switch_thread_t *thread, v
 		}
 
 		if (msg) {
+			int result;
+			memset(&sqs_msg, 0, sizeof(sqs_msg));
 			sqs_msg.body = msg->payload;
 
 			if (profile->queue_type == SQS_FIFO) {
@@ -455,19 +484,33 @@ static void *SWITCH_THREAD_FUNC mod_sqs_sender_thread(switch_thread_t *thread, v
 
 				if (asprintf(&sqs_msg.message_deduplication_id, "%s_%s", msg->event_name, msg->unique_key) < 0) {
 					switch_log_printf(SWITCH_CHANNEL_LOG, SWITCH_LOG_ERROR, "Failed to create message_deduplication_id for FIFO queue (profile '%s', event '%s', unique_key '%s'). Message is lost!\n", profile->name, msg->event_name, msg->unique_key);
+					switch_safe_free(sqs_msg.message_group_id);
 					free_msg(msg);
 					continue;
 				}
 			}
 
-			int result = send_message_to_sqs(profile->aws_params, &sqs_msg, &err);
+			if (profile->aws_params->destination == AWS_DEST_SNS) {
+				if (asprintf(&sqs_msg.subject, "freeswitch.%s", msg->event_name ? msg->event_name : "unknown") < 0) {
+					switch_log_printf(SWITCH_CHANNEL_LOG, SWITCH_LOG_ERROR, "Failed to create SNS subject (profile '%s', event '%s'). Message is lost!\n", profile->name, msg->event_name);
+					switch_safe_free(sqs_msg.message_group_id);
+					switch_safe_free(sqs_msg.message_deduplication_id);
+					free_msg(msg);
+					continue;
+				}
+				sqs_msg.event_name = msg->event_name;
+				sqs_msg.switch_name = switch_core_get_switchname();
+				result = publish_message_to_sns(profile->aws_params, &sqs_msg, &err);
+			} else {
+				result = send_message_to_sqs(profile->aws_params, &sqs_msg, &err);
+			}
 
 			if (result != 0) {
 				if (err) {
-					switch_log_printf(SWITCH_CHANNEL_LOG, SWITCH_LOG_ERROR, "Failed to send message to SQS! error: '%s'\n", err);
+					switch_log_printf(SWITCH_CHANNEL_LOG, SWITCH_LOG_ERROR, "Failed to send message to %s! error: '%s'\n", dest_name, err);
 					switch_safe_free(err);
 				} else {
-					switch_log_printf(SWITCH_CHANNEL_LOG, SWITCH_LOG_ERROR, "Failed to send message to SQS! No errors reported.\n");
+					switch_log_printf(SWITCH_CHANNEL_LOG, SWITCH_LOG_ERROR, "Failed to send message to %s! No errors reported.\n", dest_name);
 				}
 
 				if (switch_queue_trypush(profile->send_queue, msg) != SWITCH_STATUS_SUCCESS) {
@@ -475,19 +518,15 @@ static void *SWITCH_THREAD_FUNC mod_sqs_sender_thread(switch_thread_t *thread, v
 					free_msg(msg);
 				}
 			} else {
-				//switch_log_printf(SWITCH_CHANNEL_LOG, SWITCH_LOG_DEBUG, "'%s' Event sent to SQS successfully.\n", msg->event_name);
 				if (profile->type == CDR_PROFILE) {
-					switch_log_printf(SWITCH_CHANNEL_LOG, SWITCH_LOG_INFO, "CDR for '%s' was sent to SQS successfully.\n", msg->unique_key);
+					switch_log_printf(SWITCH_CHANNEL_LOG, SWITCH_LOG_INFO, "CDR for '%s' was sent to %s successfully.\n", msg->unique_key, dest_name);
 				}
 				free_msg(msg);
 			}
 
-			if (sqs_msg.message_group_id) {
-				switch_safe_free(sqs_msg.message_group_id);
-			}
-			if (sqs_msg.message_deduplication_id) {
-				switch_safe_free(sqs_msg.message_deduplication_id);
-			}
+			switch_safe_free(sqs_msg.message_group_id);
+			switch_safe_free(sqs_msg.message_deduplication_id);
+			switch_safe_free(sqs_msg.subject);
 		}
 	}
 
@@ -529,10 +568,10 @@ static void mod_sqs_event_handler(switch_event_t *evt) {
 	switch_strdup(msg->unique_key, switch_event_get_header(evt, "Event-Sequence"));
 	switch_tolower_max(msg->event_name);
 
-    // Check if size of the serialized event is over 256KB, and reject it if it is as SQS does not support that size.
+	// Reject payloads over 1 MiB (SQS and SNS maximum message size).
 	size_t size_in_bytes = strlen(msg->payload);
-	if (size_in_bytes > 1048576) {
-		switch_log_printf(SWITCH_CHANNEL_LOG, SWITCH_LOG_ERROR, "Message payload larger than 1MB, dropping message!\n");
+	if (size_in_bytes > MAX_AWS_MESSAGE_BYTES) {
+		switch_log_printf(SWITCH_CHANNEL_LOG, SWITCH_LOG_ERROR, "Message payload larger than 1 MiB, dropping message!\n");
 		free_msg(msg);
 		return;
 	}
@@ -565,10 +604,10 @@ switch_status_t mod_sqs_cdr_handler(switch_core_session_t *session) {
 	switch_strdup(msg->payload, cJSON_PrintUnformatted(json_cdr));
 	sanitize_msg(msg->payload);
 
-	// Check if size of the serialized event is over 256KB, and reject it if it is as SQS does not support that size.
+	// Reject payloads over 1 MiB (SQS and SNS maximum message size).
 	size_t size_in_bytes = strlen(msg->payload);
-	if (size_in_bytes > 1048576) {
-		switch_log_printf(SWITCH_CHANNEL_LOG, SWITCH_LOG_ERROR, "CDR payload larger than 1MB, dropping message!\n");
+	if (size_in_bytes > MAX_AWS_MESSAGE_BYTES) {
+		switch_log_printf(SWITCH_CHANNEL_LOG, SWITCH_LOG_ERROR, "CDR payload larger than 1 MiB, dropping message!\n");
 		goto cleanup;
 	}
 
